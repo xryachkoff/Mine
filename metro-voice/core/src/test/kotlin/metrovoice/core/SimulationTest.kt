@@ -1,5 +1,6 @@
 package metrovoice.core
 
+import metrovoice.core.engine.TripEngine
 import metrovoice.core.graph.MetroGraph
 import metrovoice.core.graph.MetroNetwork
 import metrovoice.core.sim.RideEvaluator
@@ -63,6 +64,38 @@ class SimulationTest {
             assertTrue(texts.none { "Nadzaledevi" in it }, "handheld=$handheld $texts")
             assertTrue(spoken.none { it.t > arrival - 30 && "Change here" in it.announcement.text }, "handheld=$handheld $texts")
             assertEquals(texts.last(), "You have arrived. Have a great day!", "the goodbye is the last word: $texts")
+        }
+    }
+
+    /**
+     * From the second recorded ride: a minute after "you have arrived" the exit escalator was read as
+     * a departure and the next station was announced.
+     */
+    @Test
+    fun afterTheGoodbyeAnEscalatorSaysNothingAndTheTripIsOver() {
+        val legs = listOf(metrovoice.core.sim.Leg("1", "marjanishvili", "liberty-square"))
+        for (handheld in listOf(false, true)) {
+            val ride = RideSimulator.generate(
+                network, legs,
+                metrovoice.core.sim.SimOptions(handheld = handheld, getsOffAndLingers = true, destination = "liberty-square"),
+            )
+            val texts = mutableListOf<String>()
+            val finished = mutableListOf<String>()
+            val engine = TripEngine(network, listOf("en"), listener = object : TripEngine.Listener {
+                override fun onAnnouncements(announcements: List<metrovoice.core.announce.Announcement>) {
+                    texts += announcements.map { it.text }
+                }
+                override fun onFinished(stationId: String) { finished += stationId }
+            })
+            engine.setDestination("liberty-square")
+            for (r in ride.records) when (r) {
+                is metrovoice.core.trace.TraceRecord.Acc -> engine.onAccelerometer(r.t, r.x, r.y, r.z)
+                is metrovoice.core.trace.TraceRecord.Loc -> engine.onLocation(r.t, r.lat, r.lon, r.acc)
+                else -> Unit
+            }
+            assertEquals("You have arrived. Have a great day!", texts.last(), "handheld=$handheld $texts")
+            assertTrue(texts.none { "Avlabari" in it }, "handheld=$handheld $texts")
+            assertEquals(listOf("liberty-square"), finished, "handheld=$handheld")
         }
     }
 

@@ -244,6 +244,7 @@ object Scenarios {
             Scenario("transfer, in hand", transfer, SimOptions(handheld = true), "transfer without motion detection"),
             Scenario("left the metro, trip left running", listOf(Leg("1", "liberty-square", "marjanishvili")), SimOptions(leavesAndForgetsToStop = true), "street noise must not become a station"),
             Scenario("got off, long escalator at the station", listOf(Leg("1", "liberty-square", "marjanishvili")), SimOptions(getsOffAndLingers = true), "an escalator is not a departure"),
+            Scenario("destination set, got off, long escalator", listOf(Leg("1", "marjanishvili", "liberty-square")), SimOptions(getsOffAndLingers = true, destination = "liberty-square"), "after the goodbye nothing is said"),
             Scenario("pocket, no fixes, destination set", line1, SimOptions(fixProbability = 0.0, destination = "nadzaledevi"), "dead reckoning on estimated times"),
             Scenario("pocket, no fixes, trains 25% faster", line1, SimOptions(fixProbability = 0.0, destination = "nadzaledevi", speedFactor = 0.75), "estimated times are wrong"),
             Scenario("in hand, no fixes", line1, SimOptions(handheld = true, fixProbability = 0.0, destination = "nadzaledevi"), "nothing to go on: must stay silent"),

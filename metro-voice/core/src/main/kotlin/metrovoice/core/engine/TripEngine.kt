@@ -1,6 +1,7 @@
 package metrovoice.core.engine
 
 import metrovoice.core.announce.Announcement
+import metrovoice.core.announce.AnnouncementKind
 import metrovoice.core.announce.Announcer
 import metrovoice.core.graph.MetroNetwork
 import metrovoice.core.motion.MotionDetector
@@ -24,6 +25,8 @@ class TripEngine(
         fun onAnnouncements(announcements: List<Announcement>) {}
         fun onEstimate(estimate: Estimate, phase: Phase) {}
         fun onPhase(change: PhaseChange) {}
+        /** The rider reached the destination and has been told so: time to end the trip. */
+        fun onFinished(stationId: String) {}
     }
 
     val detector = MotionDetector(detectorConfig)
@@ -114,6 +117,8 @@ class TripEngine(
     }
 
     private fun emit(list: List<Announcement>) {
-        if (list.isNotEmpty()) listener.onAnnouncements(list)
+        if (list.isEmpty()) return
+        listener.onAnnouncements(list)
+        list.firstOrNull { it.kind == AnnouncementKind.ARRIVED }?.stationId?.let(listener::onFinished)
     }
 }

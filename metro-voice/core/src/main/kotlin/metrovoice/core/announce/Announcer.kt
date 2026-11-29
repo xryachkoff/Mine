@@ -82,12 +82,22 @@ class Announcer(
     private val seen = HashSet<String>()
 
     /**
+     * The goodbye has been said: the ride is over and nothing else is announced. Whatever the sensors
+     * report next — an escalator, a walk to the exit — is not a train leaving for the next station.
+     */
+    var finished = false
+        private set
+
+    /**
      * Where the rider is going. The station before it is announced with "this is your stop", and at
      * the destination the rider hears a goodbye instead of the next station.
      */
     var destination: String? = null
         set(value) {
-            if (field != value) arrivedSaidFor = null
+            if (field != value) {
+                arrivedSaidFor = null
+                finished = false
+            }
             field = value
         }
 
@@ -96,11 +106,13 @@ class Announcer(
         lastNextSaid = null
         directionWarningGiven = false
         arrivedSaidFor = null
+        finished = false
         seen.clear()
     }
 
     /** Call whenever the estimate may say "standing at a station": after a stop, a fix, or user input. */
     fun onStandingUpdate(estimate: Estimate): List<Announcement> {
+        if (finished) return emptyList()
         val current = estimate.current ?: return emptyList()
         if (current.probability < threshold || estimate.atStationProbability < threshold) return emptyList()
         val out = mutableListOf<Announcement>()
@@ -116,6 +128,7 @@ class Announcer(
             // Journey over: no "next station", no talk about direction.
             if (arrivedSaidFor != current.stationId) {
                 arrivedSaidFor = current.stationId
+                finished = true
                 out += languages.map { lang -> Announcement(AnnouncementKind.ARRIVED, current.stationId, lang, Phrases.get(lang, "arrived")) }
             }
             return out
@@ -139,6 +152,7 @@ class Announcer(
      */
     fun onApproach(approach: Approach?): List<Announcement> {
         approach ?: return emptyList()
+        if (finished) return emptyList()
         if (approach.probability < threshold || approach.remainingSeconds > approachLeadSeconds) return emptyList()
         if (approach.stationId == lastStationSaid) return emptyList()
         lastStationSaid = approach.stationId
@@ -164,7 +178,7 @@ class Announcer(
     }
 
     /** Call after the tracker processed a departure. */
-    fun onDeparture(estimate: Estimate): List<Announcement> = nextToSay(estimate).orEmpty()
+    fun onDeparture(estimate: Estimate): List<Announcement> = if (finished) emptyList() else nextToSay(estimate).orEmpty()
 
     private fun nextToSay(estimate: Estimate): List<Announcement>? {
         val next = estimate.next ?: return null

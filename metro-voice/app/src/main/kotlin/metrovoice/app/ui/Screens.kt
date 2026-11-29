@@ -75,6 +75,7 @@ import metrovoice.app.NearStation
 import metrovoice.app.Profile
 import metrovoice.app.TripInfo
 import metrovoice.app.TripStats
+import metrovoice.app.TripSummary
 import metrovoice.app.UiState
 import metrovoice.core.graph.Line
 import metrovoice.core.graph.MetroNetwork
@@ -103,11 +104,21 @@ fun HomeScreen(
     onSetWork: (String) -> Unit,
     /** The rider's own trips of the last month: offers the usual destinations first. */
     stats: TripStats = TripStats(),
+    /** Station the phone is at right now, when known: what the rider usually does from here goes first. */
+    here: String? = null,
+    /** The ride that has just ended at its destination. */
+    arrived: TripSummary? = null,
 ) {
     val p = LocalPalette.current
     var picking by remember { mutableStateOf<String?>(null) } // "home" | "work" | "other"
-    fun monthly(id: String?) = id?.let { stats.arrivals[it] }?.takeIf { it > 0 }?.let { "${tripsCount(it)} за месяц" }
-    val frequent = stats.frequentDestinations(exclude = setOf(profile.homeStationId, profile.workStationId))
+    // From this very station the rider usually goes to…: that tile comes first and says so.
+    val usual = stats.usualFrom(here, limit = 1).firstOrNull()
+    fun monthly(id: String?) = when {
+        id == null -> null
+        id == usual?.first -> "обычно отсюда · ${tripsCount(usual.second)}"
+        else -> stats.arrivals[id]?.takeIf { it > 0 }?.let { "${tripsCount(it)} за месяц" }
+    }
+    val frequent = stats.frequentDestinations(exclude = setOf(profile.homeStationId, profile.workStationId, usual?.first))
 
     ScreenColumn(
         scroll = true,
@@ -125,18 +136,34 @@ fun HomeScreen(
         CardSurface(Modifier.fillMaxWidth().padding(top = 8.dp), color = p.tintCream, padding = PaddingValues(0.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(start = 20.dp, top = 20.dp, bottom = 20.dp)) {
-                    Text("Готов к поездке", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        when (profile.nearStation) {
-                            NearStation.AUTO -> "Начну сам, когда подойдёте к станции."
-                            NearStation.REMIND -> "Напомню у ваших станций."
-                            NearStation.OFF -> "Назову станцию и следующую — прямо в наушники."
-                        },
-                        fontSize = 14.sp, color = p.ink.copy(alpha = 0.72f),
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    PillButton("Демо", onDemo, icon = Icons.Default.PlayArrow, filled = true)
+                    if (arrived != null) {
+                        // The trip ended by itself at the destination: say so instead of the usual greeting.
+                        Text("Вы приехали", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            listOfNotNull(
+                                arrived.from?.let { "${network.ruName(it)} → ${network.ruName(arrived.to)}" } ?: network.ruName(arrived.to),
+                                "${arrived.minutes} мин".takeIf { arrived.minutes > 0 },
+                            ).joinToString(" · "),
+                            fontSize = 14.sp, color = p.ink.copy(alpha = 0.72f),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text("Поездка завершена, запись в истории.", fontSize = 12.sp, color = p.ink.copy(alpha = 0.72f))
+                    } else {
+                        Text("Готов к поездке", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            when {
+                                here != null -> "Вы у станции ${network.ruName(here)}."
+                                profile.nearStation == NearStation.AUTO -> "Начну сам, когда подойдёте к станции."
+                                profile.nearStation == NearStation.REMIND -> "Напомню у ваших станций."
+                                else -> "Назову станцию и следующую — прямо в наушники."
+                            },
+                            fontSize = 14.sp, color = p.ink.copy(alpha = 0.72f),
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        PillButton("Демо", onDemo, icon = Icons.Default.PlayArrow, filled = true)
+                    }
                 }
                 ModeIllustration("subway", network.lines.first().displayColor(), Modifier.padding(end = 8.dp).size(width = 120.dp, height = 132.dp))
             }
@@ -144,18 +171,35 @@ fun HomeScreen(
 
         SectionTitle("Куда едем")
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            PlaceTile(
-                Icons.Default.Home, "Дом", profile.homeStationId?.let(network::ruName),
-                selected = destination != null && destination == profile.homeStationId,
-                note = monthly(profile.homeStationId),
-                onClick = { profile.homeStationId?.let { onDestination(if (destination == it) null else it) } ?: run { picking = "home" } },
-            )
-            PlaceTile(
-                AppIcons.Work, "Работа", profile.workStationId?.let(network::ruName),
-                selected = destination != null && destination == profile.workStationId,
-                note = monthly(profile.workStationId),
-                onClick = { profile.workStationId?.let { onDestination(if (destination == it) null else it) } ?: run { picking = "work" } },
-            )
+            val home: @Composable () -> Unit = {
+                PlaceTile(
+                    Icons.Default.Home, "Дом", profile.homeStationId?.let(network::ruName),
+                    selected = destination != null && destination == profile.homeStationId,
+                    note = monthly(profile.homeStationId),
+                    onClick = { profile.homeStationId?.let { onDestination(if (destination == it) null else it) } ?: run { picking = "home" } },
+                )
+            }
+            val work: @Composable () -> Unit = {
+                PlaceTile(
+                    AppIcons.Work, "Работа", profile.workStationId?.let(network::ruName),
+                    selected = destination != null && destination == profile.workStationId,
+                    note = monthly(profile.workStationId),
+                    onClick = { profile.workStationId?.let { onDestination(if (destination == it) null else it) } ?: run { picking = "work" } },
+                )
+            }
+            when (usual?.first) {
+                null -> { home(); work() }
+                profile.homeStationId -> { home(); work() }
+                profile.workStationId -> { work(); home() }
+                else -> {
+                    PlaceTile(
+                        Icons.Default.Star, "Отсюда обычно", network.ruName(usual.first),
+                        selected = destination == usual.first, note = "${tripsCount(usual.second)} за месяц",
+                        onClick = { onDestination(if (destination == usual.first) null else usual.first) },
+                    )
+                    home(); work()
+                }
+            }
             // Where this rider actually goes, from their own trips: one tap instead of a search.
             frequent.forEach { (id, count) ->
                 PlaceTile(
@@ -164,7 +208,9 @@ fun HomeScreen(
                     onClick = { onDestination(if (destination == id) null else id) },
                 )
             }
-            val other = destination?.takeIf { d -> d != profile.homeStationId && d != profile.workStationId && frequent.none { it.first == d } }
+            val other = destination?.takeIf { d ->
+                d != profile.homeStationId && d != profile.workStationId && d != usual?.first && frequent.none { it.first == d }
+            }
             PlaceTile(
                 AppIcons.Flag, "Другая станция", other?.let(network::ruName),
                 selected = other != null, emptyLabel = "Выбрать",
@@ -191,6 +237,8 @@ fun HomeScreen(
             network,
             title = when (which) { "home" -> "Станция у дома"; "work" -> "Станция у работы"; else -> "Куда едете?" },
             frequent = stats.arrivals,
+            fromHere = if (which == "other") here?.let { h -> network.ruName(h) to stats.usualFrom(h) } else null,
+            roleOf = { stats.role(it, profile) },
             onPick = { id ->
                 when (which) { "home" -> onSetHome(id); "work" -> onSetWork(id) }
                 onDestination(id)
@@ -444,6 +492,8 @@ fun TripScreen(
             ),
             onClear = if (state.destination != null) ({ onDestination(null); pickingDestination = false }) else null,
             frequent = stats.arrivals,
+            fromHere = state.entryStation?.let { h -> network.ruName(h) to stats.usualFrom(h) },
+            roleOf = { stats.role(it, profile) },
             onPick = { onDestination(it); pickingDestination = false },
             onDismiss = { pickingDestination = false },
         )
@@ -537,6 +587,8 @@ private fun StationRow(
     modifier: Modifier = Modifier,
     /** Which way the train moves along this list, when known: the "next" tag gets an arrow. */
     arrowDown: Boolean? = null,
+    /** What the station is to the rider ("дом", "работа", "часто"); shown when no stronger tag takes the place. */
+    role: String? = null,
 ) {
     val p = LocalPalette.current
     Row(modifier.fillMaxWidth().height(IntrinsicSize.Min).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -556,6 +608,7 @@ private fun StationRow(
         val tag: (@Composable () -> Unit)? = when {
             isCurrent -> ({ Tag("вы здесь", color) })
             isNext -> ({ Tag(if (nextSure) "далее" else "далее?", color, arrowDown = arrowDown?.takeIf { nextSure }) })
+            role != null -> ({ Text(role, fontSize = 12.sp, color = p.muted) })
             else -> null
         }
         val weight = if (isCurrent) FontWeight.Bold else FontWeight.Medium
@@ -606,6 +659,9 @@ fun LineScreen(
     onAtStation: (String) -> Unit,
     /** Opens with the "are you at this station?" dialog (for screenshots). */
     initialConfirmStation: String? = null,
+    /** With these the rider's own stations — home, work, the frequent ones — are marked in the list. */
+    profile: Profile = Profile(),
+    stats: TripStats = TripStats(),
 ) {
     val p = LocalPalette.current
     var selected by remember { mutableStateOf(initialLineId) }
@@ -643,7 +699,7 @@ fun LineScreen(
                         name = network.ruName(id), color = color,
                         isCurrent = id == currentId, isNext = id == next?.stationId,
                         nextSure = (next?.probability ?: 0.0) >= 0.85, isDestination = id == state.destination,
-                        arrowDown = arrowDown,
+                        arrowDown = arrowDown, role = stats.role(id, profile),
                         modifier = Modifier.clickable(enabled = tappable, onClickLabel = "Отметить, что я на этой станции") { confirmStation = id },
                     )
                 }
@@ -761,6 +817,8 @@ fun ProfileScreen(
     onNearStation: (NearStation) -> Unit,
     onDemo: () -> Unit,
     onSignOut: () -> Unit,
+    /** Installed build, shown at the bottom: the first thing to check when something "was already fixed". */
+    version: String = "",
 ) {
     val p = LocalPalette.current
     var picking by remember { mutableStateOf<String?>(null) } // "home" | "work"
@@ -841,6 +899,12 @@ fun ProfileScreen(
                 Text(if (account.isGuest) "Войти в аккаунт" else "Выйти из аккаунта")
             }
         }
+        if (version.isNotEmpty()) {
+            Text(
+                "Metro Voice $version", fontSize = 12.sp, color = p.muted, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+            )
+        }
         Spacer(Modifier.height(24.dp))
     }
 
@@ -911,15 +975,33 @@ fun StationPickerDialog(
     onClear: (() -> Unit)? = null,
     /** Trips to each station in the last month: the usual ones go first, with the count. */
     frequent: Map<String, Int> = emptyMap(),
+    /** Name of the station the rider is at, and where they usually go from it (id to trips). Shown above everything else. */
+    fromHere: Pair<String, List<Pair<String, Int>>>? = null,
+    /** Short tag per station ("дом", "часто"…) in the full list, so the rider's own stations stand out. */
+    roleOf: (String) -> String? = { null },
 ) {
     val p = LocalPalette.current
-    val usual = frequent.filter { it.value >= 2 && shortcuts.none { s -> s.first == it.key } }.toList().sortedByDescending { it.second }.take(5)
+    val likely = fromHere?.second.orEmpty()
+    val usual = frequent.filter { it.value >= 2 && shortcuts.none { s -> s.first == it.key } && likely.none { l -> l.first == it.key } }
+        .toList().sortedByDescending { it.second }.take(5)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, fontWeight = FontWeight.SemiBold) },
         text = {
             LazyColumn(Modifier.heightIn(max = 440.dp)) {
-                items(shortcuts, key = { "s-${it.first}" }) { (id, label) ->
+                if (likely.isNotEmpty()) {
+                    item(key = "h-here") {
+                        Text("От станции ${fromHere?.first} обычно", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = p.ink, modifier = Modifier.padding(bottom = 4.dp))
+                    }
+                    items(likely, key = { "l-${it.first}" }) { (id, count) ->
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { onPick(id) }, verticalAlignment = Alignment.CenterVertically) {
+                            Text(network.ruName(id), fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = p.ink, modifier = Modifier.weight(1f))
+                            Text(tripsCount(count), fontSize = 12.sp, color = p.muted)
+                        }
+                    }
+                }
+                // A shortcut that repeats the line above ("from here usually: home") would only add noise.
+                items(shortcuts.filter { s -> likely.none { it.first == s.first } }, key = { "s-${it.first}" }) { (id, label) ->
                     Text(label, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = p.ink, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { onPick(id) }.padding(vertical = 12.dp))
                 }
                 if (onClear != null) item(key = "clear") {
@@ -945,10 +1027,10 @@ fun StationPickerDialog(
                         }
                     }
                     items(line.stations, key = { "${line.id}-$it" }) { id ->
-                        Text(
-                            network.ruName(id), fontSize = 16.sp, color = p.ink,
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { onPick(id) }.padding(vertical = 12.dp),
-                        )
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { onPick(id) }, verticalAlignment = Alignment.CenterVertically) {
+                            Text(network.ruName(id), fontSize = 16.sp, color = p.ink, modifier = Modifier.weight(1f).padding(vertical = 12.dp))
+                            roleOf(id)?.let { Text(it, fontSize = 12.sp, color = p.muted) }
+                        }
                     }
                 }
             }

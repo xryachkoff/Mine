@@ -37,6 +37,9 @@ import androidx.core.location.LocationManagerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.google.android.gms.location.CurrentLocationRequest
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import metrovoice.app.ui.HistoryScreen
 import metrovoice.app.ui.HomeScreen
 import metrovoice.app.ui.LineScreen
@@ -48,6 +51,7 @@ import metrovoice.core.announce.Announcement
 import metrovoice.core.announce.AnnouncementKind
 import metrovoice.core.announce.Phrases
 import metrovoice.core.graph.MetroNetwork
+import metrovoice.core.graph.distanceMeters
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -150,6 +154,11 @@ class MainActivity : ComponentActivity() {
 
         // Recounted when a trip ends: the usual destinations may have changed.
         val stats = remember(state.running) { TripStats.load(this) }
+        // Which station the rider is at before the trip starts: "from here you usually go to…".
+        var here by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(state.running) {
+            if (!state.running) nearestStation(network) { here = it }
+        }
         val acc = account
         when {
             acc == null -> WelcomeScreen(
@@ -189,6 +198,7 @@ class MainActivity : ComponentActivity() {
                         AuthManager.signOut(this)
                         screen = "main"
                     },
+                    version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull().orEmpty(),
                 )
             }
             screen == "history" -> {
@@ -215,6 +225,8 @@ class MainActivity : ComponentActivity() {
                         TripBus.commands.tryEmit(Command.AtStation(it))
                         screen = "main"
                     },
+                    profile = profile,
+                    stats = stats,
                 )
             }
             state.running -> {
@@ -252,7 +264,33 @@ class MainActivity : ComponentActivity() {
                 onSetHome = { ProfileStore.setHome(this, it); AutoStart.sync(this) },
                 onSetWork = { ProfileStore.setWork(this, it); AutoStart.sync(this) },
                 stats = stats,
+                here = here,
+                arrived = state.arrived,
             )
+        }
+    }
+
+    /**
+     * Station within [HERE_METERS] of the phone, from one low-power location read. Only when the
+     * permission is already granted: opening the app never asks for it.
+     */
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun nearestStation(network: MetroNetwork, onResult: (String?) -> Unit) {
+        if (!hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION) && !hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) return
+        val request = CurrentLocationRequest.Builder()
+            .setPriority(Priority.PRIORITY_BALANCED_POWER_ACCURACY)
+            .setMaxUpdateAgeMillis(5 * 60_000L)
+            .setDurationMillis(10_000L)
+            .build()
+        runCatching {
+            LocationServices.getFusedLocationProviderClient(this).getCurrentLocation(request, null)
+                .addOnSuccessListener { loc ->
+                    onResult(loc?.let { l ->
+                        network.graph.stations.minByOrNull { distanceMeters(it.lat, it.lon, l.latitude, l.longitude) }
+                            ?.takeIf { distanceMeters(it.lat, it.lon, l.latitude, l.longitude) <= HERE_METERS + l.accuracy }
+                            ?.id
+                    })
+                }
         }
     }
 
@@ -318,6 +356,9 @@ private enum class Notice(val title: String, val text: String) {
         "Включите «Местоположение» в настройках телефона, затем снова нажмите «Начать поездку».",
     ),
 }
+
+/** A station this close to the phone counts as "you are here" on the home screen. */
+private const val HERE_METERS = 300.0
 
 private val requiredPermissions = buildList {
     add(Manifest.permission.ACCESS_FINE_LOCATION)

@@ -74,6 +74,9 @@ class TripService : LifecycleService() {
         /** No new station for this long: a forgotten trip. Shorter when the trip started by itself. */
         private const val IDLE_LIMIT_AUTO_MS = 15 * 60_000L
         private const val IDLE_LIMIT_MANUAL_MS = 60 * 60_000L
+        /** At the destination: the trip ends once the goodbye is spoken, or after this long at the latest. */
+        private const val GOODBYE_LIMIT_MS = 12_000L
+        private const val GOODBYE_PAUSE_MS = 1_500L
 
         fun startIntent(context: Context, auto: Boolean = false, stationId: String? = null): Intent =
             Intent(context, TripService::class.java).setAction(ACTION_START)
@@ -101,6 +104,8 @@ class TripService : LifecycleService() {
     /** Entry station of a self-started trip: not spoken until another station is reached. */
     private var silentAtStation: String? = null
     @Volatile private var outsideSinceMs: Long? = null
+    private var arrivedAt: String? = null
+    private var finishing = false
     @Volatile private var lastProgressMs = 0L
 
     private val sensors by lazy { getSystemService(SensorManager::class.java) }
@@ -166,7 +171,7 @@ class TripService : LifecycleService() {
         speaker = Speaker(this) { lang -> TripBus.update { it.copy(missingVoices = it.missingVoices + lang) } }
 
         handler.post {
-            trace?.write(TraceRecord.Meta(0.0, net.graph.city, "${Build.MANUFACTURER} ${Build.MODEL} API ${Build.VERSION.SDK_INT}", "0.7.1"))
+            trace?.write(TraceRecord.Meta(0.0, net.graph.city, "${Build.MANUFACTURER} ${Build.MODEL} API ${Build.VERSION.SDK_INT}", appVersion(this)))
             engine = TripEngine(net, listOf("ru", "en"), listener = EngineListener()).also { e ->
                 TripBus.state.value.destination?.let {
                     trace?.write(TraceRecord.Dest(0.0, it))
@@ -218,7 +223,7 @@ class TripService : LifecycleService() {
         engine = null
         if (visited.size >= 2) AutoStart.sync(this) // a finished trip may change which stations count as "mine"
         // The destination belongs to this ride: tomorrow's trip starts without yesterday's "home".
-        TripBus.update { it.copy(running = false, phase = "—", estimate = null, lastSaid = null, destination = null) }
+        TripBus.update { it.copy(running = false, phase = "—", estimate = null, lastSaid = null, destination = null, entryStation = null) }
         super.onDestroy()
     }
 
@@ -248,12 +253,23 @@ class TripService : LifecycleService() {
         override fun onPhase(change: PhaseChange) {
             trace?.write(TraceRecord.Phase(change.atSeconds, change.phase.name, engine?.detector?.lastVariance ?: 0.0))
         }
+
+        /** The rider is where they wanted to be: let the goodbye finish, then end the trip for them. */
+        override fun onFinished(stationId: String) {
+            arrivedAt = stationId
+            val end = Runnable { finish("Вы приехали.") }
+            val settings = ProfileStore.profile.value
+            val speaking = !settings.muted && silentAtStation == null
+            if (speaking) speaker?.whenIdle { handler.postDelayed(end, GOODBYE_PAUSE_MS) }
+            handler.postDelayed(end, if (speaking) GOODBYE_LIMIT_MS else GOODBYE_PAUSE_MS * 2)
+        }
     }
 
     /** Remembers the stations passed and keeps the sidecar file for the history list up to date. */
     private fun visit(stationId: String) {
         if (visited.lastOrNull() == stationId) return
         visited += stationId
+        if (visited.size == 1) TripBus.update { it.copy(entryStation = stationId) }
         lastProgressMs = SystemClock.elapsedRealtime()
         tripFile?.let { f -> runCatching { TripHistory.stationsFile(f).writeText(visited.joinToString("\n")) } }
     }
@@ -292,6 +308,12 @@ class TripService : LifecycleService() {
     }
 
     private fun finish(reason: String) {
+        if (finishing) return
+        finishing = true
+        arrivedAt?.let { to ->
+            val minutes = ((SystemClock.elapsedRealtimeNanos() - startNs) / 60e9).toInt()
+            TripBus.update { it.copy(arrived = TripSummary(visited.firstOrNull()?.takeIf { v -> v != to }, to, minutes)) }
+        }
         val route = visited.takeIf { it.size >= 2 }?.let { v ->
             val net = network
             fun name(id: String) = net?.station(id)?.name?.let { it["ru"] ?: it["en"] } ?: id
@@ -316,6 +338,9 @@ class TripService : LifecycleService() {
         }
         stopSelf()
     }
+
+    private fun appVersion(context: Context): String =
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
 
     private fun refreshNotification() {
         if (!::handler.isInitialized) return

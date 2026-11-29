@@ -31,6 +31,12 @@ class Speaker(context: Context, private val onMissingVoice: (String) -> Unit) : 
     private val pending = mutableListOf<Announcement>()
     private val inFlight = AtomicInteger(0)
     private var counter = 0
+    @Volatile private var onIdle: (() -> Unit)? = null
+
+    /** Calls [block] once, when everything queued so far has been spoken. Not called if nothing is being said. */
+    fun whenIdle(block: () -> Unit) {
+        onIdle = block
+    }
 
     override fun onInit(status: Int) {
         synchronized(this) {
@@ -72,6 +78,7 @@ class Speaker(context: Context, private val onMissingVoice: (String) -> Unit) : 
         if (inFlight.decrementAndGet() <= 0) {
             inFlight.set(0)
             audio.abandonAudioFocusRequest(focus)
+            onIdle?.also { onIdle = null }?.invoke()
         }
     }
 

@@ -24,7 +24,14 @@ data class UiState(
     val startedElapsedMs: Long? = null,
     val lastFixElapsedMs: Long? = null,
     val lastFixAccuracyMeters: Int? = null,
+    /** Station where this trip started: "from here you usually go to…" needs it. */
+    val entryStation: String? = null,
+    /** The ride that just ended at its destination; shown on the home screen until the next one starts. */
+    val arrived: TripSummary? = null,
 )
+
+/** A finished ride in three facts. [from] is null when only the destination was seen. */
+data class TripSummary(val from: String?, val to: String, val minutes: Int)
 
 sealed interface Command {
     /** User says "I am at this station" — correction for the tracker and ground truth for the log. */
@@ -130,7 +137,24 @@ data class TripStats(
     val arrivals: Map<String, Int> = emptyMap(),
     /** Trips that started at the station. */
     val departures: Map<String, Int> = emptyMap(),
+    /** Trips by pair: station where the ride started -> station where it ended -> count. */
+    val routes: Map<String, Map<String, Int>> = emptyMap(),
 ) {
+    /**
+     * Where the rider usually goes from [stationId], most frequent first. The entry station alone tells
+     * "to work" from "back home", so the time of day is not needed.
+     */
+    fun usualFrom(stationId: String?, limit: Int = 2): List<Pair<String, Int>> =
+        routes[stationId].orEmpty().filter { it.value >= 2 && it.key != stationId }.toList().sortedByDescending { it.second }.take(limit)
+
+    /** What the station is to this rider, for a short tag in station lists. Null: nothing special. */
+    fun role(stationId: String, profile: Profile): String? = when {
+        stationId == profile.homeStationId -> "дом"
+        stationId == profile.workStationId -> "работа"
+        (arrivals[stationId] ?: 0) + (departures[stationId] ?: 0) >= 2 -> "часто"
+        else -> null
+    }
+
     /** Stations worth offering as a destination, most visited first. Once is chance, twice is a habit. */
     fun frequentDestinations(exclude: Set<String?>, limit: Int = 3): List<Pair<String, Int>> =
         arrivals.filter { it.value >= 2 && it.key !in exclude }.toList().sortedByDescending { it.second }.take(limit)
@@ -146,6 +170,7 @@ data class TripStats(
         fun of(routes: List<List<String>>) = TripStats(
             arrivals = routes.groupingBy { it.last() }.eachCount(),
             departures = routes.groupingBy { it.first() }.eachCount(),
+            routes = routes.groupBy { it.first() }.mapValues { (_, trips) -> trips.groupingBy { it.last() }.eachCount() },
         )
 
         fun load(context: Context): TripStats = of(TripHistory.recentRoutes(context))

@@ -72,17 +72,33 @@ class ScreenshotTest {
     private val stats = TripStats(
         arrivals = mapOf("didube" to 14, "rustaveli" to 11, "technical-university" to 5, "avlabari" to 2, "isani" to 1),
         departures = mapOf("didube" to 13, "rustaveli" to 12, "technical-university" to 4),
+        routes = mapOf(
+            "rustaveli" to mapOf("didube" to 9, "avlabari" to 2),
+            "didube" to mapOf("rustaveli" to 8, "technical-university" to 5),
+            "marjanishvili" to mapOf("liberty-square" to 4),
+        ),
     )
 
     @Composable
-    private fun Home(profile: Profile = this.profile, destination: String? = "didube", stats: TripStats = this.stats) =
-        HomeScreen(network, profile, destination, {}, {}, {}, {}, {}, {}, {}, {}, stats)
+    private fun Home(
+        profile: Profile = this.profile, destination: String? = "didube", stats: TripStats = this.stats,
+        here: String? = null, arrived: TripSummary? = null,
+    ) = HomeScreen(network, profile, destination, {}, {}, {}, {}, {}, {}, {}, {}, stats, here, arrived)
 
     @Composable
     private fun Trip(state: UiState, profile: Profile = this.profile) =
         TripScreen(network, state, profile, now, {}, {}, {}, {}, {})
 
     @Test fun home() = shot("01-home") { Home() }
+
+    /** At a station the rider knows: what they usually do from here comes first. */
+    @Test fun homeAtWork() = shot("01b-home-at-station") { Home(destination = null, here = "rustaveli") }
+
+    @Test fun homeAtOtherStation() = shot("01c-home-usual-from-here") { Home(destination = null, here = "marjanishvili") }
+
+    @Test fun homeArrived() = shot("01d-home-arrived") {
+        Home(destination = null, here = "liberty-square", arrived = TripSummary("marjanishvili", "liberty-square", 7))
+    }
 
     @Test fun homeFirstRun() = shot("02-home-first-run") { Home(Profile(), null, TripStats()) }
 
@@ -119,7 +135,7 @@ class ScreenshotTest {
         Trip(riding.copy(estimate = Estimate(0.0, null, null, 0, outside = true)))
     }
 
-    @Test fun line() = shot("10-line") { LineScreen(network, UiState(), "1", {}, {}) }
+    @Test fun line() = shot("10-line") { LineScreen(network, UiState(), "1", {}, {}, profile = profile, stats = stats) }
 
     @Test fun lineCorrection() = shot("11-line-correct-position", dark = true) { LineScreen(network, riding, "1", {}, {}) }
 
@@ -148,7 +164,7 @@ class ScreenshotTest {
         ProfileScreen(
             network, Account("u1", "Ника Б.", "nika@example.com", "google.com"), profile, signInAvailable = true,
             onBack = {}, onSetHome = {}, onSetWork = {}, onToggleMute = {}, onToggleLanguage = {}, onTestVoice = {},
-            onNearStation = {}, onDemo = {}, onSignOut = {},
+            onNearStation = {}, onDemo = {}, onSignOut = {}, version = "0.7.2",
         )
     }
 
@@ -168,6 +184,8 @@ class ScreenshotTest {
             network, "Куда едете?", onPick = {}, onDismiss = {},
             shortcuts = listOf("didube" to "Домой · Дидубе", "rustaveli" to "На работу · Руставели"), onClear = {},
             frequent = stats.arrivals,
+            fromHere = "Марджанишвили" to stats.usualFrom("marjanishvili"),
+            roleOf = { stats.role(it, profile) },
         )
     }
 
