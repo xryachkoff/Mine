@@ -25,8 +25,11 @@ data class Line(
     val color: String? = null,
     /** Station ids in track order. */
     val stations: List<String>,
-    /** Measured moving time per segment (size = stations.size - 1). Null = estimate from distance. */
-    val segmentSeconds: List<Double>? = null,
+    /**
+     * Measured moving time per segment (size = stations.size - 1); a null entry or a null list means
+     * "not measured yet": the time is then estimated from the distance.
+     */
+    val segmentSeconds: List<Double?>? = null,
     /** Kind of transport: "subway", later "tram", "bus", "light_rail". Lines are grouped by it in the UI. */
     val mode: String = "subway",
 )
@@ -38,6 +41,14 @@ data class Transfer(
     val walkSeconds: Double = 120.0,
 )
 
+/**
+ * Radio landmarks: what the phone hears at a station without any internet. Key of [cells] is
+ * "mcc-mnc-cellId" of the cell the phone is registered on, value is the station id.
+ * Cells differ per operator, so this is a seed: the app learns the rest on the rider's own trips.
+ */
+@Serializable
+data class Anchors(val cells: Map<String, String> = emptyMap())
+
 /** City package as stored in graph.json. */
 @Serializable
 data class MetroGraph(
@@ -47,6 +58,7 @@ data class MetroGraph(
     val stations: List<Station>,
     val lines: List<Line>,
     val transfers: List<Transfer> = emptyList(),
+    val anchors: Anchors = Anchors(),
 ) {
     companion object {
         private val json = Json { ignoreUnknownKeys = true }
@@ -77,6 +89,7 @@ class MetroNetwork(
     }
 
     fun station(id: String): Station = stationsById.getValue(id)
+    fun stationOrNull(id: String): Station? = stationsById[id]
     fun line(id: String): Line = linesById.getValue(id)
 
     fun stationAt(lineId: String, index: Int): Station = station(line(lineId).stations[index])
@@ -117,6 +130,7 @@ class MetroNetwork(
                 if (it.size != line.stations.size - 1) errors += "Line ${line.id}: segmentSeconds size ${it.size} != ${line.stations.size - 1}"
             }
         }
+        graph.anchors.cells.filter { it.value !in stationsById }.forEach { errors += "Anchor ${it.key}: unknown station ${it.value}" }
         for (t in graph.transfers) {
             if (t.from !in stationsById) errors += "Transfer: unknown station ${t.from}"
             if (t.to !in stationsById) errors += "Transfer: unknown station ${t.to}"

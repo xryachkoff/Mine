@@ -69,6 +69,8 @@ class Tracker(
         val lateTunnelStop: Double = 0.03,
         /** Prior weight of passing a station without stopping. */
         val skipStation: Double = 0.05,
+        /** How long a train stands at a station when the detector misses the stop altogether. */
+        val missedStopDwellSeconds: Double = 20.0,
         /** Share of weight moved to transfer hypotheses when walking is detected at a transfer station. */
         val transferShare: Double = 0.4,
         /** Weight factor for hypotheses heading away from the user's destination. */
@@ -109,6 +111,28 @@ class Tracker(
          * the rider may have got off and be walking to the exit (escalators look like a departure).
          */
         val approachVetoSeconds: Double = 20.0,
+        /**
+         * A fix this accurate, at the station the train "left", while nothing moves: the departure was a
+         * false alarm (the rider walked along the platform, then stood). Seen on the third recorded ride,
+         * where 11 s of such "riding" made the next station come 40 s too early. In a tunnel there is no
+         * signal for a fix like this.
+         */
+        val platformFixMeters: Double = 50.0,
+        /**
+         * A stop may be noticed this late without counting against "arrived": with the phone in a hand the
+         * detector needs 15–20 s of a standing train before it is sure.
+         */
+        val lateStopSeconds: Double = 25.0,
+        /**
+         * How often a stop is noticed that late. Not always: a ride that took 30 s longer than one
+         * neighbour's segment is still evidence for the other, longer one.
+         */
+        val lateStopShare: Double = 0.5,
+        /**
+         * A fix this close to the previous one is the provider repeating itself (recorded rides: 0.03–0.25 m
+         * for replays in the tunnel, 0.5–3 m for a phone really standing on the platform).
+         */
+        val replayMeters: Double = 0.3,
         /** Fixes this close to the previous one, this soon after it, are the same evidence repeated. */
         val sameFixMeters: Double = 30.0,
         val sameFixSeconds: Double = 30.0,
@@ -118,6 +142,7 @@ class Tracker(
 
     private var hypotheses: List<Hypothesis> = emptyList()
     private var lastFix: Triple<Double, Double, Double>? = null
+    private var lastCoords: Pair<Double, Double>? = null
 
     private class FixObs(val lat: Double, val lon: Double, val sigma: Double, val t: Double?, val accuracy: Double)
     /** Last fix that updated the beliefs / last fix received at all. */
@@ -145,6 +170,7 @@ class Tracker(
         hypotheses = emptyList()
         destination = null
         lastFix = null
+        lastCoords = null
         processedFix = null
         recentFix = null
         farSince = null
@@ -196,11 +222,20 @@ class Tracker(
      * must work even when the motion detector is wrong. A fix at the next station along the line both
      * moves the belief there and tells the direction.
      */
-    fun onFix(lat: Double, lon: Double, accuracyMeters: Double, atSeconds: Double? = null) {
+    fun onFix(lat: Double, lon: Double, accuracyMeters: Double, atSeconds: Double? = null, moving: Boolean = true) {
         val sigma = max(accuracyMeters, config.minFixSigmaMeters)
         val obs = FixObs(lat, lon, sigma, atSeconds, accuracyMeters)
         recentFix = obs
+        // The same spot to within centimetres: the provider answering from memory. On the recorded rides
+        // it went on doing so for 15–30 s into the tunnel, with an accuracy as good as on the platform
+        // (which is why "an accurate fix at the station" proves nothing while the detector says "moving").
+        val replayed = lastCoords?.let { distanceMeters(it.first, it.second, lat, lon) < config.replayMeters } == true
+        lastCoords = lat to lon
         if (detectLeaving(obs, accuracyMeters)) return
+        if (replayed) return
+        // Checked before the duplicate filter: the fix that proves "still on the platform" is usually one
+        // of many near-identical ones.
+        if (!moving && accuracyMeters <= config.platformFixMeters) undoDepartureAt(lat, lon)
 
         // The provider repeats positions (cached, or the rider simply stands still). Counting the same
         // evidence again and again turns a small bias into false certainty — seen on a real ride.
@@ -231,6 +266,36 @@ class Tracker(
         val updated = hypotheses.flatMap { fixBranches(it, lat, lon, sigma, atSeconds) }
         val reseed = fresh.map { it.copy(weight = it.weight * config.reseedMass) }
         hypotheses = normalize(merge(updated + reseed))
+    }
+
+    /**
+     * A radio landmark — a cell tower known to mean the station at [lat], [lon]. Evidence like a coarse fix
+     * there, but not a position: it does not veto anything, does not hide real fixes that follow, cannot
+     * bring the rider back after walking out, and cannot overturn the beliefs on its own (no fresh
+     * hypotheses are mixed in) — a wrongly learned tower far from the believed position changes nothing.
+     */
+    fun onLandmark(lat: Double, lon: Double, atSeconds: Double? = null) {
+        if (outside) return
+        val sigma = config.minFixSigmaMeters
+        if (hypotheses.isEmpty()) {
+            // The trip began underground with no fix at all: the tower is all there is.
+            hypotheses = normalize(seedFromFix(lat, lon, sigma, config.stationZoneMeters).map(::applyDestination))
+            return
+        }
+        hypotheses = normalize(merge(hypotheses.flatMap { fixBranches(it, lat, lon, sigma, atSeconds) }))
+    }
+
+    /**
+     * The train is not moving and an accurate fix puts the rider at the station some hypotheses "left":
+     * those go back to standing there, with their segment clock cleared.
+     */
+    private fun undoDepartureAt(lat: Double, lon: Double) {
+        val back = hypotheses.map { h ->
+            val p = h.position as? Position.Between ?: return@map h
+            if (distToStation(h.lineId, p.from, lat, lon) > config.stationZoneMeters) h
+            else h.copy(position = Position.At(p.from), movingSeconds = 0.0)
+        }
+        if (back != hypotheses) hypotheses = normalize(merge(back))
     }
 
     /**
@@ -428,8 +493,13 @@ class Tracker(
         val spread = if (network.isMeasured(h.lineId, p.from, p.to)) config.measuredSpread else config.estimatedSpread
         val out = mutableListOf<Hypothesis>()
 
-        // Log-ratio: arriving 3x faster than expected is impossible, 20% slower is ordinary.
-        val arrive = durationLikelihood(moved, expected, spread) + 1e-4
+        // Log-ratio: arriving 3x faster than expected is impossible, 20% slower is ordinary. And the stop
+        // itself is noticed late: the train may have been standing for a while already. Only for one
+        // unbroken run, though: "stopped in the tunnel, then rode on" must add up on its own, or fast
+        // trains get explained as a tunnel stop plus a late arrival one station behind.
+        val late = if (h.movingSeconds > 0.0) 0.0 else (moved - expected).coerceIn(0.0, config.lateStopSeconds)
+        val arrive = (1 - config.lateStopShare) * durationLikelihood(moved, expected, spread) +
+            config.lateStopShare * durationLikelihood(moved - late, expected, spread) + 1e-4
         out += h.copy(position = Position.At(p.to), weight = h.weight * arrive, movingSeconds = 0.0)
 
         val tunnel = if (moved < 0.85 * expected) config.earlyTunnelStop else config.lateTunnelStop
@@ -437,7 +507,9 @@ class Tracker(
 
         val beyond = p.to + h.direction
         if (network.isValidIndex(h.lineId, beyond)) {
-            val expected2 = expected + network.expectedSeconds(h.lineId, p.to, beyond)
+            // Trains do not run through stations: a "skipped" one is a stop the detector missed, and the
+            // time the train stood there is part of the run.
+            val expected2 = expected + config.missedStopDwellSeconds + network.expectedSeconds(h.lineId, p.to, beyond)
             val skip = config.skipStation * durationLikelihood(moved, expected2, spread)
             if (skip > 1e-6) out += h.copy(position = Position.At(beyond), weight = h.weight * skip, movingSeconds = 0.0)
         }

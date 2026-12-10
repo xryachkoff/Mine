@@ -35,6 +35,7 @@ import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import kotlinx.coroutines.launch
+import metrovoice.core.anchor.AnchorBook
 import metrovoice.core.announce.Announcement
 import metrovoice.core.announce.AnnouncementKind
 import metrovoice.core.engine.TripEngine
@@ -61,7 +62,8 @@ class TripService : LifecycleService() {
         const val ACTION_TOGGLE_MUTE = "metrovoice.TOGGLE_MUTE"
         private const val CHANNEL = "trip"
         private const val NOTIFICATION_ID = 1
-        private const val CELL_PERIOD_MS = 10_000L
+        /** A platform cell shows up within seconds of the stop: asking every 10 s, as before 0.8, wasted most of that. */
+        private const val CELL_PERIOD_MS = 3_000L
         private const val WIFI_PERIOD_MS = 30_000L
         private const val MAX_FIX_AGE_NS = 20_000_000_000L
 
@@ -93,6 +95,7 @@ class TripService : LifecycleService() {
     private lateinit var handler: Handler
     private var network: MetroNetwork? = null
     private var engine: TripEngine? = null
+    private var anchors: AnchorBook? = null
     private var trace: TraceWriter? = null
     private var speaker: Speaker? = null
     private var startNs = 0L
@@ -172,7 +175,9 @@ class TripService : LifecycleService() {
 
         handler.post {
             trace?.write(TraceRecord.Meta(0.0, net.graph.city, "${Build.MANUFACTURER} ${Build.MODEL} API ${Build.VERSION.SDK_INT}", appVersion(this)))
-            engine = TripEngine(net, listOf("ru", "en"), listener = EngineListener()).also { e ->
+            val book = AnchorStore.load(this, net)
+            anchors = book
+            engine = TripEngine(net, listOf("ru", "en"), listener = EngineListener(), anchors = book).also { e ->
                 TripBus.state.value.destination?.let {
                     trace?.write(TraceRecord.Dest(0.0, it))
                     e.setDestination(it)
@@ -252,6 +257,12 @@ class TripService : LifecycleService() {
 
         override fun onPhase(change: PhaseChange) {
             trace?.write(TraceRecord.Phase(change.atSeconds, change.phase.name, engine?.detector?.lastVariance ?: 0.0))
+        }
+
+        /** A tower heard at a station the location fix is sure about: kept for the rides where location is silent. */
+        override fun onAnchorObserved(cell: String, stationId: String) {
+            val net = network ?: return
+            anchors?.let { AnchorStore.save(this@TripService, net, it) }
         }
 
         /** The rider is where they wanted to be: let the goodbye finish, then end the trip for them. */
@@ -404,16 +415,41 @@ class TripService : LifecycleService() {
         runCatching { fused.requestLocationUpdates(request, locationCallback, thread.looper) }
     }
 
-    // --- cell & wifi (logged only, future offline anchors) -----------------------------------
+    // --- cell towers (offline anchors) & wifi (logged only) ---------------------------------
 
     private val cellTick = object : Runnable {
         @SuppressLint("MissingPermission")
         override fun run() {
-            runCatching { telephony.allCellInfo }.getOrNull()?.let { infos ->
-                trace?.write(TraceRecord.Cell(now(), infos.mapNotNull(::cellObs)))
+            // Android 10+: without an explicit request the phone answers from a cache that can be many
+            // seconds old. The system may still throttle requests; then the cached list comes back.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching { telephony.requestCellInfoUpdate({ handler.post(it) }, cellCallback) }
+                    .onFailure { readCachedCells() }
+            } else {
+                readCachedCells()
             }
             handler.postDelayed(this, CELL_PERIOD_MS)
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readCachedCells() {
+        runCatching { telephony.allCellInfo }.getOrNull()?.let(::onCells)
+    }
+
+    private val cellCallback by lazy {
+        @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+        object : TelephonyManager.CellInfoCallback() {
+            override fun onCellInfo(cellInfo: MutableList<CellInfo>) = onCells(cellInfo)
+            override fun onError(errorCode: Int, detail: Throwable?) = readCachedCells()
+        }
+    }
+
+    private fun onCells(infos: List<CellInfo>) {
+        val cells = infos.mapNotNull(::cellObs)
+        val t = now()
+        trace?.write(TraceRecord.Cell(t, cells))
+        engine?.onCells(t, cells)
     }
 
     private fun cellObs(c: CellInfo): TraceRecord.CellObs? {

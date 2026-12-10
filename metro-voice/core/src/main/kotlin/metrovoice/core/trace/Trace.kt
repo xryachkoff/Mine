@@ -3,6 +3,7 @@ package metrovoice.core.trace
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import metrovoice.core.anchor.AnchorBook
 import metrovoice.core.announce.Announcement
 import metrovoice.core.engine.TripEngine
 import metrovoice.core.graph.MetroNetwork
@@ -34,7 +35,10 @@ sealed interface TraceRecord {
     data class Loc(override val t: Double, val lat: Double, val lon: Double, val acc: Double, val provider: String? = null) : TraceRecord
 
     @Serializable
-    data class CellObs(val type: String, val id: Long? = null, val area: Int? = null, val mcc: String? = null, val mnc: String? = null, val dbm: Int? = null, val registered: Boolean = false)
+    data class CellObs(val type: String, val id: Long? = null, val area: Int? = null, val mcc: String? = null, val mnc: String? = null, val dbm: Int? = null, val registered: Boolean = false) {
+        /** "mcc-mnc-cellId", the key of cell anchors; null when the modem reports no real identity. */
+        fun key(): String? = if (id == null || id <= 0 || id >= Int.MAX_VALUE || mcc == null || mnc == null) null else "$mcc-$mnc-$id"
+    }
 
     @Serializable @SerialName("cell")
     data class Cell(override val t: Double, val cells: List<CellObs>) : TraceRecord
@@ -77,9 +81,11 @@ object TraceReplayer {
         network: MetroNetwork,
         languages: List<String> = listOf("en"),
         destination: String? = null,
+        /** Cell anchors to use; by default the ones in the city package. */
+        anchors: AnchorBook? = null,
     ): Result = replayRecords(
         lines.filter { it.isNotBlank() }.mapNotNull { runCatching { TraceCodec.decode(it) }.getOrNull() },
-        network, languages, destination,
+        network, languages, destination, anchors,
     )
 
     fun replayRecords(
@@ -87,6 +93,7 @@ object TraceReplayer {
         network: MetroNetwork,
         languages: List<String> = listOf("en"),
         destination: String? = null,
+        anchors: AnchorBook? = null,
     ): Result {
         val spoken = mutableListOf<Spoken>()
         val labels = mutableListOf<TraceRecord.Label>()
@@ -95,7 +102,7 @@ object TraceReplayer {
             override fun onAnnouncements(announcements: List<Announcement>) {
                 announcements.forEach { spoken += Spoken(now, it) }
             }
-        })
+        }, anchors = anchors ?: AnchorBook(network.graph.anchors.cells))
         destination?.let(engine::setDestination)
         for (r in records) {
             now = r.t
@@ -103,6 +110,7 @@ object TraceReplayer {
                 is TraceRecord.Acc -> engine.onAccelerometer(r.t, r.x, r.y, r.z)
                 is TraceRecord.Loc -> engine.onLocation(r.t, r.lat, r.lon, r.acc)
                 is TraceRecord.Dest -> engine.setDestination(r.stationId)
+                is TraceRecord.Cell -> engine.onCells(r.t, r.cells)
                 is TraceRecord.Label -> labels += r // ground truth is not fed to the engine
                 else -> Unit
             }

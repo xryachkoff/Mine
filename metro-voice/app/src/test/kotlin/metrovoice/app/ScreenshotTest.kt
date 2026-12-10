@@ -164,7 +164,7 @@ class ScreenshotTest {
         ProfileScreen(
             network, Account("u1", "Ника Б.", "nika@example.com", "google.com"), profile, signInAvailable = true,
             onBack = {}, onSetHome = {}, onSetWork = {}, onToggleMute = {}, onToggleLanguage = {}, onTestVoice = {},
-            onNearStation = {}, onDemo = {}, onSignOut = {}, version = "0.7.2",
+            onNearStation = {}, onDemo = {}, onSignOut = {}, version = "0.8.0",
         )
     }
 

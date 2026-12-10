@@ -1,5 +1,6 @@
 package metrovoice.core.sim
 
+import metrovoice.core.anchor.AnchorBook
 import metrovoice.core.announce.AnnouncementKind
 import metrovoice.core.graph.MetroNetwork
 import metrovoice.core.trace.TraceRecord
@@ -47,6 +48,19 @@ data class SimOptions(
      * ride: this must not be read as "left for the next station".
      */
     val getsOffAndLingers: Boolean = false,
+    /**
+     * Before boarding the rider walks along the platform and stops; the fading walk reads as "the train
+     * left, then stopped in the tunnel", while accurate fixes keep showing the platform. From the third
+     * recorded ride, where the phantom seconds made the next station come 40 s too early.
+     */
+    val walksPlatformBeforeBoarding: Boolean = false,
+    /**
+     * Segment (0-based) in the middle of which the rider takes the phone out: walking-like shaking for
+     * a while. Also the third ride: the segment clock restarted and "arriving" came after the stop.
+     */
+    val phoneOutInSegment: Int? = null,
+    /** Every station has a cell tower of its own, heard a few seconds after the train stops. */
+    val cells: Boolean = false,
 )
 
 /** Ground truth: the train stood at [stationId] from [arrive] to [depart]; [nextStationId] comes after it. */
@@ -65,11 +79,21 @@ data class TruthStop(
 
 class SimulatedRide(val records: List<TraceRecord>, val truth: List<TruthStop>, val options: SimOptions)
 
+/** Made-up cell towers, one per station, for rides simulated with [SimOptions.cells]. */
+object SimCells {
+    private const val MCC = "999"
+    private const val MNC = "01"
+    fun id(network: MetroNetwork, stationId: String): Long = 1000L + network.graph.stations.indexOfFirst { it.id == stationId }
+    fun obs(network: MetroNetwork, stationId: String) = TraceRecord.CellObs("lte", id(network, stationId), mcc = MCC, mnc = MNC, dbm = -90, registered = true)
+    fun anchors(network: MetroNetwork): Map<String, String> = network.graph.stations.associate { "$MCC-$MNC-${id(network, it.id)}" to it.id }
+}
+
 object RideSimulator {
     private const val HZ = 50
     const val STAND_SD = 0.06
     const val RIDE_SD = 0.8
     const val WALK_SD = 5.0
+    private const val CELL_DELAY = 4.0
 
     fun generate(network: MetroNetwork, legs: List<Leg>, options: SimOptions = SimOptions()): SimulatedRide {
         val rnd = Random(options.seed)
@@ -98,16 +122,29 @@ object RideSimulator {
             val dLon = gaussian() * options.fixErrorMeters / (111_320.0 * cos(Math.toRadians(s.lat)))
             records += TraceRecord.Loc(r4(t), s.lat + dLat, s.lon + dLon, options.fixAccuracyMeters, "sim")
         }
-        fun dwell(stationId: String, lineId: String, next: String?, withFix: Boolean, transferArrival: Boolean = false) {
+        fun platformFix(stationId: String) {
+            val s = network.station(stationId)
+            records += TraceRecord.Loc(r4(t), s.lat + rnd.nextDouble(-3e-5, 3e-5), s.lon + rnd.nextDouble(-3e-5, 3e-5), 8.0, "sim")
+        }
+        fun dwell(stationId: String, lineId: String, next: String?, withFix: Boolean, transferArrival: Boolean = false, platformWalk: Boolean = false) {
             val arrive = t
             records += TraceRecord.Label(r4(t), stationId)
-            if (withFix && options.fixDelaySeconds < options.dwellSeconds) {
-                acc(options.fixDelaySeconds, standSd)
-                fix(stationId)
-                acc(options.dwellSeconds - options.fixDelaySeconds, standSd)
-            } else {
-                acc(options.dwellSeconds, standSd)
+            if (platformWalk) {
+                platformFix(stationId)
+                acc(30.0, WALK_SD)
+                acc(11.0, RIDE_SD) // the walk fading out: a "departure"
+                repeat(4) { acc(10.0, STAND_SD); platformFix(stationId) } // standing, waiting for the train
+                acc(10.0, WALK_SD) // boarding
             }
+            // The phone moves to the station's cell a few seconds after the train stops (third ride: 1–9 s).
+            val cellAt = if (options.cells) t + CELL_DELAY else Double.MAX_VALUE
+            val fixAt = if (withFix && options.fixDelaySeconds < options.dwellSeconds) t + options.fixDelaySeconds else Double.MAX_VALUE
+            val end = t + options.dwellSeconds
+            for (at in listOf(cellAt, fixAt).filter { it < end }.sorted()) {
+                acc(at - t, standSd)
+                if (at == cellAt) records += TraceRecord.Cell(r4(t), listOf(SimCells.obs(network, stationId))) else fix(stationId)
+            }
+            acc(end - t, standSd)
             truth += TruthStop(stationId, lineId, arrive, t, next, transferArrival)
         }
 
@@ -122,7 +159,10 @@ object RideSimulator {
 
             var i = from
             // The first station of every leg has a fix: the user is at the platform with signal.
-            dwell(stations[i], leg.lineId, stations[i + step], withFix = true, transferArrival = legIndex > 0)
+            dwell(
+                stations[i], leg.lineId, stations[i + step], withFix = true, transferArrival = legIndex > 0,
+                platformWalk = legIndex == 0 && options.walksPlatformBeforeBoarding,
+            )
             while (i != to) {
                 val expected = network.expectedSeconds(leg.lineId, i, i + step)
                 val travel = expected * options.speedFactor * (1 + rnd.nextDouble(-0.05, 0.05))
@@ -130,6 +170,10 @@ object RideSimulator {
                     acc(travel * 0.4, rideSd)
                     acc(20.0, standSd)
                     acc(travel * 0.6, rideSd)
+                } else if (segment == options.phoneOutInSegment) {
+                    acc(travel * 0.4, rideSd)
+                    acc(minOf(15.0, travel * 0.3), WALK_SD)
+                    acc(travel * 0.6 - minOf(15.0, travel * 0.3), rideSd)
                 } else {
                     acc(travel, rideSd)
                 }
@@ -190,7 +234,8 @@ object RideEvaluator {
 
     /** Runs the engine over the simulated ride (ground-truth labels are not fed in) and scores what it said. */
     fun run(network: MetroNetwork, ride: SimulatedRide): Score {
-        val result = TraceReplayer.replayRecords(ride.records.asSequence(), network, listOf("en"), ride.options.destination)
+        val anchors = if (ride.options.cells) AnchorBook(SimCells.anchors(network)) else null
+        val result = TraceReplayer.replayRecords(ride.records.asSequence(), network, listOf("en"), ride.options.destination, anchors)
         return score(ride.truth, result.spoken)
     }
 
@@ -247,6 +292,10 @@ object Scenarios {
             Scenario("destination set, got off, long escalator", listOf(Leg("1", "marjanishvili", "liberty-square")), SimOptions(getsOffAndLingers = true, destination = "liberty-square"), "after the goodbye nothing is said"),
             Scenario("pocket, no fixes, destination set", line1, SimOptions(fixProbability = 0.0, destination = "nadzaledevi"), "dead reckoning on estimated times"),
             Scenario("pocket, no fixes, trains 25% faster", line1, SimOptions(fixProbability = 0.0, destination = "nadzaledevi", speedFactor = 0.75), "estimated times are wrong"),
+            Scenario("platform walk before boarding", line1, SimOptions(walksPlatformBeforeBoarding = true, fixProbability = 0.0, destination = "nadzaledevi"), "a walk along the platform is not a ride"),
+            Scenario("phone taken out mid-segment", line1, SimOptions(phoneOutInSegment = 2, fixProbability = 0.0, destination = "nadzaledevi"), "the segment clock keeps running"),
+            Scenario("in hand, no fixes, cell towers", line1, SimOptions(handheld = true, fixProbability = 0.0, cells = true, destination = "nadzaledevi"), "towers alone carry the ride"),
+            Scenario("pocket, no fixes, cell towers", line1, SimOptions(fixProbability = 0.0, cells = true, destination = "nadzaledevi"), "towers confirm what the clock says"),
             Scenario("in hand, no fixes", line1, SimOptions(handheld = true, fixProbability = 0.0, destination = "nadzaledevi"), "nothing to go on: must stay silent"),
         )
     }

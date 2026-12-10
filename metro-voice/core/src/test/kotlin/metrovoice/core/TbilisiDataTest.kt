@@ -9,7 +9,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/** Sanity check of the bundled Tbilisi package: plumbing only, timings are distance estimates. */
+/** Sanity check of the bundled Tbilisi package: plumbing, plus the few things measured on real rides. */
 class TbilisiDataTest {
     private val network = MetroNetwork(MetroGraph.parse(File("../app/src/main/assets/cities/tbilisi.json").readText()))
 
@@ -18,6 +18,22 @@ class TbilisiDataTest {
         assertEquals(listOf(16, 7), network.lines.map { it.stations.size })
         assertEquals("Площадь Свободы", network.station("liberty-square").name["ru"])
         assertEquals(listOf("2"), network.transferLines("1", "station-square-1").map { it.id })
+    }
+
+    @Test
+    fun measuredSegmentsAndCellTowersComeWithThePackage() {
+        val stations = network.line("1").stations
+        fun seconds(a: String, b: String) = network.expectedSeconds("1", stations.indexOf(a), stations.indexOf(b))
+        assertEquals(86.0, seconds("avlabari", "liberty-square"))
+        assertEquals(86.0, seconds("liberty-square", "avlabari"))
+        assertEquals(55.0, seconds("isani", "300-aragveli"))
+        assertTrue(network.isMeasured("1", stations.indexOf("rustaveli"), stations.indexOf("marjanishvili")))
+        // Not ridden with the recorder yet: still an estimate from the distance.
+        assertTrue(!network.isMeasured("1", stations.indexOf("varketili"), stations.indexOf("samgori")))
+
+        val cells = network.graph.anchors.cells
+        assertEquals("isani", cells["282-02-501472"])
+        assertEquals(setOf("liberty-square", "rustaveli", "marjanishvili", "avlabari", "300-aragveli", "isani"), cells.values.toSet())
     }
 
     @Test

@@ -32,5 +32,25 @@
     "1": {
       "ru": "Ахметели-Варкетильская линия"
     }
+  },
+  "_segmentSeconds": "Departure-to-stop times measured on recorded rides (accelerometer and pressure), seconds. Segments not listed are estimated from distance.",
+  "segmentSeconds": {
+    "isani|300-aragveli": 55,
+    "300-aragveli|avlabari": 58,
+    "avlabari|liberty-square": 86,
+    "liberty-square|rustaveli": 81,
+    "rustaveli|marjanishvili": 55
+  },
+  "_cells": "Cell the phone registers on at a station, 'mcc-mnc-cellId' (LTE, operator 282-02), seen on recorded rides. Other operators are learned on the phone.",
+  "cells": {
+    "282-02-501310": "liberty-square",
+    "282-02-501320": "liberty-square",
+    "282-02-497738": "rustaveli",
+    "282-02-497888": "rustaveli",
+    "282-02-497727": "marjanishvili",
+    "282-02-501319": "avlabari",
+    "282-02-501331": "300-aragveli",
+    "282-02-501311": "300-aragveli",
+    "282-02-501472": "isani"
   }
 }

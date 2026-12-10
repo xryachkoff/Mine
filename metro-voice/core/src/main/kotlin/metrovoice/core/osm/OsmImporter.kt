@@ -2,6 +2,7 @@ package metrovoice.core.osm
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import metrovoice.core.graph.Anchors
 import metrovoice.core.graph.Line
 import metrovoice.core.graph.MetroGraph
 import metrovoice.core.graph.Names
@@ -44,12 +45,18 @@ object OsmImporter {
         val overrides: NameOverrides = NameOverrides(),
     )
 
-    /** data/overrides/<city>.json: {"stations": {id: {lang: name}}, "lines": {id: {lang: name}}} */
+    /**
+     * data/overrides/<city>.json — what OSM does not know: name fixes ({"stations": {id: {lang: name}}, "lines": …}),
+     * moving times measured on real rides ({"segmentSeconds": {"stationA|stationB": seconds}}, either order)
+     * and cell towers heard at stations ({"cells": {"mcc-mnc-cellId": stationId}}).
+     */
     @Serializable
     data class NameOverrides(
         val city: Names = emptyMap(),
         val stations: Map<String, Names> = emptyMap(),
         val lines: Map<String, Names> = emptyMap(),
+        val segmentSeconds: Map<String, Double> = emptyMap(),
+        val cells: Map<String, String> = emptyMap(),
     ) {
         companion object {
             fun parse(text: String): NameOverrides = Json { ignoreUnknownKeys = true }.decodeFromString(serializer(), text)
@@ -90,6 +97,8 @@ object OsmImporter {
                 name = lineNames + options.overrides.lines[lineId].orEmpty(),
                 color = rel.tags["colour"],
                 stations = ids,
+                segmentSeconds = ids.zipWithNext { a, b -> options.overrides.segmentSeconds["$a|$b"] ?: options.overrides.segmentSeconds["$b|$a"] }
+                    .takeIf { times -> times.any { it != null } },
                 mode = rel.tags["route"] ?: "subway",
             )
         }
@@ -109,7 +118,9 @@ object OsmImporter {
         }
         val unknown = options.overrides.stations.keys - stations.keys
         require(unknown.isEmpty()) { "Overrides for unknown stations: $unknown" }
-        return MetroGraph(options.city, options.overrides.city, finalStations, lines, transfers)
+        val unknownCells = options.overrides.cells.values.toSet() - stations.keys
+        require(unknownCells.isEmpty()) { "Cell anchors for unknown stations: $unknownCells" }
+        return MetroGraph(options.city, options.overrides.city, finalStations, lines, transfers, Anchors(options.overrides.cells))
     }
 
     private fun OsmMember.isStop() = role == "stop" || role.startsWith("stop_")
